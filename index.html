@@ -31,12 +31,12 @@ const video = $('video'), canvas = $('view');
 const gl = canvas.getContext('webgl');
 if (!gl) alert('เบราว์เซอร์นี้ไม่รองรับ WebGL');
 
-const vs = `attribute vec2 p; uniform mat4 m; uniform float span; varying vec2 uv;
+const vs = `attribute vec2 p; uniform mat4 m; uniform float span, hspan; varying vec2 uv;
 void main(){
   uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5);
   vec3 pos = vec3(p, 0.);
   if (span > 0.0) {   // จอโค้ง 180 องศา รัศมี 3 เมตร (span = มุมแนวตั้ง)
-    float lon = p.x * 1.570796, lat = p.y * span * 0.5;
+    float lon = p.x * hspan * 0.5, lat = p.y * span * 0.5;
     pos = 3.0 * vec3(cos(lat)*sin(lon), sin(lat), -cos(lat)*cos(lon));
   }
   gl_Position = m * vec4(pos, 1.);
@@ -46,6 +46,7 @@ void main(){
 const fs = `precision mediump float;
 varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui;
 void main(){
+  if (ui > 1.5) { gl_FragColor = vec4(1.0, 0.9, 0.0, 1.0); return; }  // ลำแสง
   if (ui > 0.5) { gl_FragColor = texture2D(tex, uv); return; }
   // vrEye = 0: แบ่ง 2 จอ, -1: ตาซ้าย, 1: ตาขวา
   bool split = vrEye == 0.0;
@@ -118,14 +119,18 @@ const panel = document.createElement('canvas');
 panel.width = 1024; panel.height = 256;
 const ctx = panel.getContext('2d');
 let dome = false;
-const BW = 188;   // ความกว้างปุ่ม
+const BW = 134;   // ความกว้างปุ่ม
+let zoom = 1;
+const zoomBy = k => { zoom = Math.min(Math.max(zoom * k, 0.5), 2.5); };
 const buttons = [
-  { x: 20,  label: () => '« 10 วิ',  run: () => seekBy(-10) },
-  { x: 216, label: () => 'เล่น/หยุด', run: () => toggle() },
-  { x: 412, label: () => '10 วิ »',  run: () => seekBy(10) },
-  { x: 608, label: () => dome ? 'จอแบน' : 'โค้ง 180°', run: () => { dome = !dome; } },
-  { x: 804, label: () => '✕ ปิด VR', run: () => session.end() },
-];
+  { label: () => '« 10',  run: () => seekBy(-10) },
+  { label: () => video.paused ? 'เล่น' : 'หยุด', run: () => toggle() },
+  { label: () => '10 »',  run: () => seekBy(10) },
+  { label: () => 'ซูม −', run: () => zoomBy(1/1.2) },
+  { label: () => 'ซูม +', run: () => zoomBy(1.2) },
+  { label: () => dome ? 'จอแบน' : '180°', run: () => { dome = !dome; zoom = 1; } },
+  { label: () => '✕ ปิด', run: () => session.end() },
+].map((b, i) => ({ ...b, x: 20 + i * 142 }));
 let panelY = -1.1, hover = null;
 const time = t => Math.floor(t/60) + ':' + String(Math.floor(t%60)).padStart(2,'0');
 function seekTo(t){
@@ -159,6 +164,16 @@ function aim(xrFrame, source, space){
   const y = (panelY + 0.25 - (m[13] - m[9]*t)) / 0.5 * 256;
   return x >= 0 && x <= 1024 && y >= 0 && y <= 256 ? { x, y } : null;
 }
+// เมทริกซ์ของแถบบางๆ ที่ใช้เป็นลำแสงจากคอนโทรลเลอร์
+function laser(m, len){
+  const d = [-m[8], -m[9], -m[10]];
+  const sx = -d[2], sz = d[0], n = Math.hypot(sx, sz) || 1;
+  return new Float32Array([
+    sx/n*0.004, 0, sz/n*0.004, 0,
+    d[0]*len/2, d[1]*len/2, d[2]*len/2, 0,
+    0, 0, 1, 0,
+    m[12]+d[0]*len/2, m[13]+d[1]*len/2, m[14]+d[2]*len/2, 1]);
+}
 function click(hit){
   if (!hit) return toggle();   // กดนอกแผง = เล่น/หยุด
   if (hit.y < 100) return seekTo((hit.x - 20) / 984 * video.duration);
@@ -189,7 +204,7 @@ async function enterVR(){
     s.onend = () => { session = null; hover = null; gl.bindFramebuffer(gl.FRAMEBUFFER, null); };
     s.onselect = e => click(aim(e.frame, e.inputSource, space));  // ไกปืน = กดปุ่ม
     s.onsqueezestart = () => s.end();                              // ปุ่มบีบข้างด้าม = ออก
-    const pushed = new Set();
+    const pushed = new Set(), held = new Set();
     const frame = (t, xr) => {
       s.requestAnimationFrame(frame);
       const pose = xr.getViewerPose(space);
@@ -197,7 +212,20 @@ async function enterVR(){
       gl.clearColor(0,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
       if (!pose || !upload()) return;
       hover = null;
+      const beams = [];
       for (const src of s.inputSources) {
+        const ray = xr.getPose(src.targetRaySpace, space);
+        if (ray) {
+          const m = ray.transform.matrix, t = (Z - m[14]) / -m[10];
+          beams.push(laser(m, aim(xr, src, space) ? t : 1.5));
+        }
+        // ปุ่ม A/X = เล่น/หยุด, ปุ่ม B/Y = ออกจาก VR
+        const pad = src.gamepad && src.gamepad.buttons || [];
+        for (const [n, run] of [[4, toggle], [5, () => s.end()]]) {
+          const key = src.handedness + n;
+          if (!pad[n] || !pad[n].pressed) held.delete(key);
+          else if (!held.has(key)) { held.add(key); run(); }
+        }
         hover = aim(xr, src, space) || hover;
         // โยกจอยสติ๊กซ้าย/ขวา = ย้อน/ข้าม 10 วินาที
         const a = src.gamepad ? src.gamepad.axes[2] || 0 : 0;
@@ -205,6 +233,9 @@ async function enterVR(){
         else if (Math.abs(a) > 0.7 && !pushed.has(src.handedness)) {
           pushed.add(src.handedness); seekBy(a > 0 ? 10 : -10);
         }
+        // โยกขึ้น = ซูมเข้า, โยกลง = ซูมออก
+        const up = src.gamepad ? src.gamepad.axes[3] || 0 : 0;
+        if (Math.abs(up) > 0.6 && Math.abs(a) < 0.5) zoomBy(1 - up * 0.01);
       }
       paintPanel();
       gl.bindTexture(gl.TEXTURE_2D, panelTex);
@@ -212,20 +243,24 @@ async function enterVR(){
       gl.bindTexture(gl.TEXTURE_2D, videoTex);
       // จอกว้าง 3 เมตร ห่าง 2.5 เมตร
       const aspect = video.videoWidth / video.videoHeight;
-      const h = Math.min(1.5 / aspect, 0.9), w = h * aspect;
-      panelY = dome ? -1.1 : -h - 0.3;
+      const base = Math.min(1.5 / aspect, 0.9);
+      const h = base * zoom, w = h * aspect;
+      panelY = dome ? -1.1 : Math.max(-h - 0.3, -1.2);
       const bar = new Float32Array([1,0,0,0, 0,0.25,0,0, 0,0,1,0, 0,panelY,Z,1]);
       const model = new Float32Array([w,0,0,0, 0,h,0,0, 0,0,1,0, 0,0,-2.5,1]);
       for (const view of pose.views) {
         const v = layer.getViewport(view);
         gl.viewport(v.x, v.y, v.width, v.height);
         const camera = mul(view.projectionMatrix, view.transform.inverse.matrix);
-        gl.uniform1f(loc('span'), dome ? Math.min(Math.PI / aspect, 2.6) : 0);
+        gl.uniform1f(loc('span'), dome ? Math.min(Math.PI / aspect * zoom, 2.9) : 0);
+        gl.uniform1f(loc('hspan'), Math.min(Math.PI * zoom, 6.2));
         quad(dome ? camera : mul(camera, model), view.eye === 'right' ? 1 : -1);
         gl.uniform1f(loc('span'), 0);
         gl.bindTexture(gl.TEXTURE_2D, panelTex);
         gl.uniform1f(loc('ui'), 1);
         quad(mul(view.projectionMatrix, mul(view.transform.inverse.matrix, bar)), 0);
+        gl.uniform1f(loc('ui'), 2);
+        for (const beam of beams) quad(mul(camera, beam), 0);
         gl.uniform1f(loc('ui'), 0);
         gl.bindTexture(gl.TEXTURE_2D, videoTex);
       }
