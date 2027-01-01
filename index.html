@@ -153,11 +153,24 @@ function paintPanel(){
   }
   if (hover) { ctx.beginPath(); ctx.arc(hover.x, hover.y, 10, 0, 7); ctx.fillStyle = '#ff0'; ctx.fill(); }
 }
+// ทิศของจอ (หมุนซ้ายขวา yaw, ก้มเงย pitch) ใช้ตอนลากย้ายจอ
+let yaw = 0, pitch = 0, drag = null;
+function turn(){
+  const a = Math.cos(yaw), b = Math.sin(yaw), c = Math.cos(pitch), d = Math.sin(pitch);
+  return mul(new Float32Array([a,0,-b,0, 0,1,0,0, b,0,a,0, 0,0,0,1]),
+             new Float32Array([1,0,0,0, 0,c,d,0, 0,-d,c,0, 0,0,0,1]));
+}
+// ท่าของคอนโทรลเลอร์เมื่อมองจากจอ (เมทริกซ์หมุนกลับด้าน = สลับแถวกับคอลัมน์)
+function local(m){
+  const r = turn(), inv = new Float32Array(16);
+  for (let i=0;i<4;i++) for (let j=0;j<4;j++) inv[i*4+j] = r[j*4+i];
+  return mul(inv, m);
+}
 // หาจุดที่ลำแสงคอนโทรลเลอร์ชี้บนแผง
 function aim(xrFrame, source, space){
   const pose = xrFrame.getPose(source.targetRaySpace, space);
   if (!pose) return null;
-  const m = pose.transform.matrix;
+  const m = local(pose.transform.matrix);
   const dz = -m[10], t = (Z - m[14]) / dz;
   if (!(t > 0)) return null;
   const x = (m[12] - m[8]*t + 1) / 2 * 1024;
@@ -174,8 +187,14 @@ function laser(m, len){
     0, 0, 1, 0,
     m[12]+d[0]*len/2, m[13]+d[1]*len/2, m[14]+d[2]*len/2, 1]);
 }
+// แผงซ่อนเองเมื่อไม่ได้ชี้ 4 วินาที
+let showUntil = 0;
+const shown = () => performance.now() < showUntil;
+const keep = () => { showUntil = performance.now() + 4000; };
 function click(hit){
-  if (!hit) return toggle();   // กดนอกแผง = เล่น/หยุด
+  if (!shown()) return keep();                // ซ่อนอยู่: กดไกปืน = แสดงแผง
+  if (!hit) { showUntil = 0; return; }        // กดนอกแผง = ซ่อนทันที
+  keep();
   if (hit.y < 100) return seekTo((hit.x - 20) / 984 * video.duration);
   const b = buttons.find(b => hit.y > 115 && hit.x >= b.x && hit.x <= b.x+BW);
   if (b) b.run();
@@ -200,10 +219,9 @@ async function enterVR(){
     });
     s.updateRenderState({ baseLayer: layer });
     const space = await s.requestReferenceSpace('local');
-    session = s;
+    session = s; drag = null; keep();
     s.onend = () => { session = null; hover = null; gl.bindFramebuffer(gl.FRAMEBUFFER, null); };
     s.onselect = e => click(aim(e.frame, e.inputSource, space));  // ไกปืน = กดปุ่ม
-    s.onsqueezestart = () => s.end();                              // ปุ่มบีบข้างด้าม = ออก
     const pushed = new Set(), held = new Set();
     const frame = (t, xr) => {
       s.requestAnimationFrame(frame);
@@ -216,9 +234,23 @@ async function enterVR(){
       for (const src of s.inputSources) {
         const ray = xr.getPose(src.targetRaySpace, space);
         if (ray) {
-          const m = ray.transform.matrix, t = (Z - m[14]) / -m[10];
+          const m = ray.transform.matrix, p = local(m), t = (Z - p[14]) / -p[10];
           beams.push(laser(m, aim(xr, src, space) ? t : 1.5));
         }
+        // บีบปุ่มข้างด้ามค้าง = ลากย้ายจอ, กดจอยสติ๊กลง = จอกลับตรงกลาง
+        const grip = src.gamepad && src.gamepad.buttons[1];
+        if (ray && grip && grip.pressed) {
+          const m = ray.transform.matrix;
+          const cy = Math.atan2(m[8], m[10]);
+          const cp = Math.asin(Math.max(-1, Math.min(1, -m[9] / Math.hypot(m[8], m[9], m[10]))));
+          if (!drag) drag = { hand: src.handedness, cy, cp, yaw, pitch };
+          else if (drag.hand === src.handedness) {
+            yaw = drag.yaw + cy - drag.cy;
+            pitch = Math.max(-1.5, Math.min(1.5, drag.pitch + cp - drag.cp));
+          }
+        } else if (drag && drag.hand === src.handedness) drag = null;
+        const stick = src.gamepad && src.gamepad.buttons[3];
+        if (stick && stick.pressed) { yaw = 0; pitch = 0; }
         // ปุ่ม A/X = เล่น/หยุด, ปุ่ม B/Y = ออกจาก VR
         const pad = src.gamepad && src.gamepad.buttons || [];
         for (const [n, run] of [[4, toggle], [5, () => s.end()]]) {
@@ -226,7 +258,7 @@ async function enterVR(){
           if (!pad[n] || !pad[n].pressed) held.delete(key);
           else if (!held.has(key)) { held.add(key); run(); }
         }
-        hover = aim(xr, src, space) || hover;
+        if (shown()) hover = aim(xr, src, space) || hover;
         // โยกจอยสติ๊กซ้าย/ขวา = ย้อน/ข้าม 10 วินาที
         const a = src.gamepad ? src.gamepad.axes[2] || 0 : 0;
         if (Math.abs(a) < 0.3) pushed.delete(src.handedness);
@@ -237,6 +269,7 @@ async function enterVR(){
         const up = src.gamepad ? src.gamepad.axes[3] || 0 : 0;
         if (Math.abs(up) > 0.6 && Math.abs(a) < 0.5) zoomBy(1 - up * 0.01);
       }
+      if (hover) keep();
       paintPanel();
       gl.bindTexture(gl.TEXTURE_2D, panelTex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, panel);
@@ -251,16 +284,18 @@ async function enterVR(){
       for (const view of pose.views) {
         const v = layer.getViewport(view);
         gl.viewport(v.x, v.y, v.width, v.height);
-        const camera = mul(view.projectionMatrix, view.transform.inverse.matrix);
+        const world = mul(view.projectionMatrix, view.transform.inverse.matrix);
+        const camera = mul(world, turn());   // หมุนจอและแผงไปตามที่ลากไว้
         gl.uniform1f(loc('span'), dome ? Math.min(Math.PI / aspect * zoom, 2.9) : 0);
         gl.uniform1f(loc('hspan'), Math.min(Math.PI * zoom, 6.2));
         quad(dome ? camera : mul(camera, model), view.eye === 'right' ? 1 : -1);
         gl.uniform1f(loc('span'), 0);
+        if (!shown()) continue;
         gl.bindTexture(gl.TEXTURE_2D, panelTex);
         gl.uniform1f(loc('ui'), 1);
-        quad(mul(view.projectionMatrix, mul(view.transform.inverse.matrix, bar)), 0);
+        quad(mul(camera, bar), 0);
         gl.uniform1f(loc('ui'), 2);
-        for (const beam of beams) quad(mul(camera, beam), 0);
+        for (const beam of beams) quad(mul(world, beam), 0);
         gl.uniform1f(loc('ui'), 0);
         gl.bindTexture(gl.TEXTURE_2D, videoTex);
       }
