@@ -19,6 +19,14 @@ button{padding:6px 14px}
   <button id="openUrl">เปิดลิงก์</button>
   <button id="share">แชร์แท็บ/จอ (คอม)</button>
   <label>ซับ (.srt) <input type="file" id="subFile" accept=".srt,.vtt"></label>
+  <span id="subState"></span>
+  <label>เสียงในคลิปเป็น <select id="lang">
+    <option value="thai">ไทย</option><option value="english">อังกฤษ</option><option value="japanese">ญี่ปุ่น</option>
+    <option value="chinese">จีน</option><option value="korean">เกาหลี</option></select></label>
+  <label>ซับเป็น <select id="out">
+    <option value="thai">ไทย</option><option value="english">อังกฤษ</option><option value="same">ภาษาเดิม</option></select></label>
+  <button id="listen">🎤 AI ฟังเสียงทำซับ</button>
+  <button id="toThai">แปลซับเป็นไทย</button>
   <button id="play">เล่น / หยุด</button>
   <label>ความลึก <input type="range" id="depth" min="0" max="90" value="35"></label>
   <label><input type="checkbox" id="swap"> สลับตา</label>
@@ -208,6 +216,92 @@ $('ai').onchange = () => {
   if ($('ai').checked && !estimator && !loading) loadAI();
 };
 
+// ===== AI ฟังเสียงแล้วทำซับ (Whisper) รันในเครื่องนี้ =====
+let asr = null, asrBusy = false, asrStop = false;
+const srtTime = s => new Date(Math.round(s*1000)).toISOString().slice(11,23).replace('.', ',');
+$('listen').onclick = async () => {
+  if (asrBusy) { asrStop = true; return; }   // กดซ้ำ = หยุด
+  if (!video.src) return alert('เลือกวิดีโอก่อน (โหมดแชร์จอใช้ไม่ได้)');
+  asrBusy = true; asrStop = false;
+  const src = video.src, say = t => $('subState').textContent = t;
+  $('listen').textContent = 'หยุดทำซับ';
+  try {
+    const lang = $('lang').value, want = $('out').value;
+    // ต้องการซับไทยจากเสียงภาษาอื่น: เตรียมตัวแปลก่อน (ต้องทำทันทีหลังกดปุ่ม)
+    let translator = null;
+    if (want === 'thai' && lang !== 'thai') {
+      if (!('Translator' in self)) throw new Error('เบราว์เซอร์นี้แปลเป็นไทยไม่ได้ ใช้ Chrome รุ่นใหม่บนคอม');
+      say('กำลังเตรียมตัวแปลภาษาไทย...');
+      const codes = { english: 'en', japanese: 'ja', chinese: 'zh', korean: 'ko' };
+      translator = await Translator.create({ sourceLanguage: codes[lang], targetLanguage: 'th' });
+    }
+    say('กำลังอ่านเสียง...');
+    const ctx = new AudioContext({ sampleRate: 16000 });
+    const audio = (await ctx.decodeAudioData(await (await fetch(src)).arrayBuffer())).getChannelData(0);
+    ctx.close();
+    if (!asr) {
+      say('กำลังโหลด AI ฟังเสียง (ครั้งแรกหลายร้อย MB นานหน่อย)...');
+      const tf = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1');
+      tf.env.backends.onnx.wasm.proxy = true;
+      asr = await tf.pipeline('automatic-speech-recognition', 'onnx-community/whisper-base', { device: 'wasm', dtype: 'q8' });
+    }
+    cues = []; cueText = '';
+    const step = 30 * 16000;
+    for (let i = 0; i < audio.length && !asrStop && video.src === src; i += step) {
+      say('AI กำลังฟัง ' + Math.round(i / audio.length * 100) + '% (ได้ ' + cues.length + ' ประโยค)');
+      const part = audio.subarray(i, i + step), start = i / 16000, len = part.length / 16000;
+      const out = await asr(part, { language: $('lang').value, task: want === 'english' ? 'translate' : 'transcribe', return_timestamps: true });
+      if (video.src !== src) break;
+      for (const c of out.chunks || []) {
+        const [from, to] = c.timestamp;
+        let text = c.text.trim();
+        if (!text) continue;
+        if (translator) text = await translator.translate(text);
+        cues.push({ from: start + from, to: start + (to ?? len), text });
+        cueText = '';
+      }
+    }
+    if (video.src === src && cues.length) {
+      // ดาวน์โหลดเป็น .srt เก็บไว้ใช้ครั้งต่อไป
+      const srt = cues.map((c, n) => (n+1) + '\n' + srtTime(c.from) + ' --> ' + srtTime(c.to) + '\n' + c.text + '\n').join('\n');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([srt], { type: 'text/plain' }));
+      a.download = videoName.replace(/\.[^.]+$/, '') + '.srt';
+      a.click();
+      say('ทำซับเสร็จ ' + cues.length + ' ประโยค (บันทึกไฟล์ .srt แล้ว)');
+    } else say('ไม่ได้ซับ (ไม่พบเสียงพูด หรือเปลี่ยนวิดีโอ)');
+  } catch (e) { say('❌ ทำซับไม่ได้: ' + e.message); }
+  asrBusy = false; $('listen').textContent = '🎤 AI ฟังเสียงทำซับ';
+};
+
+// ===== แปลซับเป็นไทยด้วยตัวแปลที่มีในเบราว์เซอร์ (Chrome บนคอม) =====
+$('toThai').onclick = async () => {
+  const say = t => $('subState').textContent = t;
+  if (asrBusy) return alert('รอทำซับให้เสร็จก่อน');
+  if (!cues.length) return alert('ยังไม่มีซับ กดทำซับ หรือเลือกไฟล์ .srt ก่อน');
+  if (!('Translator' in self)) return alert('เบราว์เซอร์นี้ไม่มีตัวแปล ใช้ Chrome รุ่นใหม่บนคอม');
+  // ภาษาของซับ: ถ้าติ๊กแปลเป็นอังกฤษไว้ ซับจะเป็นอังกฤษ
+  const codes = { english: 'en', japanese: 'ja', chinese: 'zh', korean: 'ko' };
+  const from = $('out').value === 'english' ? 'en' : codes[$('lang').value];
+  if (!from) return alert('เลือกช่อง "เสียงในคลิปเป็น" ให้ตรงกับภาษาของซับก่อน (ตอนนี้เป็นไทย)');
+  try {
+    say('กำลังเตรียมตัวแปล...');
+    const translator = await Translator.create({ sourceLanguage: from, targetLanguage: 'th' });
+    const list = cues;
+    for (let i = 0; i < list.length && cues === list; i++) {
+      list[i].text = await translator.translate(list[i].text);
+      cueText = '';
+      say('แปลแล้ว ' + (i+1) + '/' + list.length);
+    }
+    if (cues !== list) return;
+    const srt = list.map((c, n) => (n+1) + '\n' + srtTime(c.from) + ' --> ' + srtTime(c.to) + '\n' + c.text + '\n').join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([srt], { type: 'text/plain' }));
+    a.download = videoName.replace(/\.[^.]+$/, '') + '.th.srt';
+    a.click();
+  } catch (e) { say('❌ แปลไม่ได้: ' + e.message); }
+};
+
 $('reset').onclick = () => {
   for (const id of ['depth','floorW','spotW','size','focus']) $(id).value = $(id).defaultValue;
   spot.x = 0.5; spot.y = 0.6;
@@ -224,21 +318,29 @@ gl.activeTexture(gl.TEXTURE0);
 
 function parseSubs(text){
   const sec = t => t.replace(',', '.').split(':').reduce((a, v) => a*60 + Number(v), 0);
-  return text.replace(/\r/g, '').split(/\n\n+/).map(block => {
-    const lines = block.split('\n');
-    const i = lines.findIndex(l => l.includes('-->'));
-    if (i < 0) return null;
-    const [from, to] = lines[i].split('-->').map(t => sec(t.trim().split(' ')[0]));
-    return { from, to, text: lines.slice(i+1).join('\n').replace(/<[^>]*>/g, '').trim() };
-  }).filter(c => c && c.text);
+  const out = [];
+  let cue = null;
+  for (const line of text.replace(/\r/g, '').split('\n')) {
+    if (line.includes('-->')) {
+      const [from, to] = line.split('-->').map(t => sec(t.trim().split(' ')[0]));
+      cue = { from, to, text: '' }; out.push(cue);
+    } else if (!line.trim()) cue = null;
+    else if (cue) cue.text += (cue.text ? '\n' : '') + line.replace(/<[^>]*>/g, '').trim();
+  }
+  return out.filter(c => c.text);
 }
 $('subFile').onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
   const bytes = await f.arrayBuffer();
-  let text = new TextDecoder('utf-8').decode(bytes);
+  const head = new Uint8Array(bytes.slice(0, 2));
+  const utf16 = head[0] === 0xFF && head[1] === 0xFE ? 'utf-16le' : head[0] === 0xFE && head[1] === 0xFF ? 'utf-16be' : null;
+  let text = new TextDecoder(utf16 || 'utf-8').decode(bytes);
   if (text.includes('\uFFFD')) text = new TextDecoder('windows-874').decode(bytes);   // ซับไทยแบบเก่า
   cues = parseSubs(text); cueText = '';
-  if (!cues.length) alert('อ่านซับไม่ได้ ตรวจว่าเป็นไฟล์ .srt');
+  const t = s => Math.floor(s/60) + ':' + String(Math.floor(s%60)).padStart(2,'0');
+  $('subState').textContent = cues.length
+    ? 'โหลดซับแล้ว ' + cues.length + ' ประโยค (ประโยคแรกที่ ' + t(cues[0].from) + ')'
+    : '❌ อ่านซับไม่ได้ ต้องเป็นไฟล์ .srt';
 };
 function updateSub(){
   const t = video.currentTime;
@@ -519,7 +621,7 @@ const toggle = () => video.paused ? video.play() : video.pause();
 const full = () => canvas.requestFullscreen();
 let videoName = 'video';
 function openVideo(src, name){
-  aiReady = false; videoName = name;
+  aiReady = false; videoName = name; cues = []; cueText = ''; $('subState').textContent = '';
   stopShare(); video.muted = false;
   video.onerror = () => alert('เปิดวิดีโอไม่ได้ ต้องเป็นลิงก์ไฟล์ .mp4 / .webm โดยตรง และเว็บต้นทางต้องอนุญาต (CORS)');
   video.onloadedmetadata = () => {
