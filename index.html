@@ -113,7 +113,19 @@ canvas.onclick = e => {
   spot.y = (e.clientY - r.top) / r.height;
 };
 // ===== AI ประเมินความลึก (Depth Anything V2 รุ่นเล็ก) รันในเครื่องนี้ =====
-let estimator = null, aiReady = false, loading = false, prev = null;
+let estimator = null, aiReady = false, loading = false;
+// กรองแนวนอนแล้วแนวตั้ง: Math.max = ขยายส่วนที่ใกล้, บวก = เฉลี่ยให้นุ่ม
+function soften(d, w, h, r, join){
+  const avg = join !== Math.max;
+  for (const [n, lines, step, stride] of [[w,h,1,w], [h,w,w,1]]) {
+    const src = d.slice();
+    for (let l=0;l<lines;l++) for (let i=0;i<n;i++) {
+      let v = 0, c = 0;
+      for (let k=Math.max(0,i-r); k<=Math.min(n-1,i+r); k++, c++) v = join(v, src[l*stride + k*step]);
+      d[l*stride + i*step] = avg ? v / c : v;
+    }
+  }
+}
 const depthTex = gl.createTexture();
 gl.activeTexture(gl.TEXTURE1);
 gl.bindTexture(gl.TEXTURE_2D, depthTex);
@@ -152,12 +164,9 @@ async function depthLoop(){
       small.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, small.width, small.height);
       const { depth } = await estimator(estimator.RawImage.fromCanvas(small));
       const data = new Uint8Array(depth.data);
-      // เฉลี่ยกับเฟรมก่อน ลดการกระพริบ (ถ้าฉากเปลี่ยนมากให้ใช้ค่าใหม่เลย)
-      if (prev && prev.length === data.length) {
-        for (let i=0;i<data.length;i++)
-          if (Math.abs(data[i]-prev[i]) < 60) data[i] = (data[i]*2 + prev[i]) / 3;
-      }
-      prev = data;
+      // ขยายขอบตัวคนเล็กน้อยแล้วทำให้นุ่ม ลดเงาซ้อน (ไม่เฉลี่ยกับเฟรมก่อน จะได้ไม่มีเงาค้าง)
+      soften(data, depth.width, depth.height, 3, Math.max);
+      soften(data, depth.width, depth.height, 3, (a, b) => a + b);
       gl.activeTexture(gl.TEXTURE1);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, depth.width, depth.height, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data);
       gl.activeTexture(gl.TEXTURE0);
@@ -169,7 +178,10 @@ async function depthLoop(){
   }
   setTimeout(depthLoop, wait);
 }
-$('ai').onchange = () => { if ($('ai').checked && !estimator && !loading) loadAI(); };
+$('ai').onchange = () => {
+  if ($('ai').checked && Number($('depth').value) > 20) $('depth').value = 20;   // AI ใช้ความลึกน้อยลง เงาซ้อนน้อยลง
+  if ($('ai').checked && !estimator && !loading) loadAI();
+};
 
 $('reset').onclick = () => {
   for (const id of ['depth','floorW','spotW','size','focus']) $(id).value = $(id).defaultValue;
@@ -405,7 +417,7 @@ const toggle = () => video.paused ? video.play() : video.pause();
 const full = () => canvas.requestFullscreen();
 $('file').onchange = e => {
   const f = e.target.files[0]; if (!f) return;
-  aiReady = false; prev = null;
+  aiReady = false;
   video.src = URL.createObjectURL(f);
   video.onloadedmetadata = () => {
     canvas.width = video.videoWidth; canvas.height = video.videoHeight;
