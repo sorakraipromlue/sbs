@@ -54,10 +54,16 @@ void main(){
 
 // ความลึกเป็นการประมาณแบบง่าย: ล่างและกลางภาพ = ใกล้, บน = ไกล
 const fs = `precision mediump float;
-varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui, floorW, spotW, size, focus, map, ai;
+varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui, floorW, spotW, size, focus, map, ai, feather;
 uniform sampler2D depthTex;
 uniform vec2 spot;
 void main(){
+  if (ui > 2.5) {   // ฉากหลังรอบตัว: สีเบลอๆ หรี่ลงจากวิดีโอ
+    vec3 sum = vec3(0.0);
+    for (int i=-2;i<=2;i++) for (int j=-2;j<=2;j++)
+      sum += texture2D(tex, clamp(uv*0.6 + 0.2 + vec2(float(i), float(j))*0.09, 0.0, 1.0)).rgb;
+    gl_FragColor = vec4(sum/25.0*0.35, 1.0); return;
+  }
   if (ui > 1.5) { gl_FragColor = vec4(1.0, 0.9, 0.0, 1.0); return; }  // ลำแสง
   if (ui > 0.5) { gl_FragColor = texture2D(tex, uv); return; }
   // vrEye = 0: แบ่ง 2 จอ, -1: ตาซ้าย, 1: ตาขวา
@@ -71,6 +77,10 @@ void main(){
   if (map > 0.5) { gl_FragColor = vec4(vec3(d), 1.0); return; }
   c.x += eye * (d - focus) * strength;
   gl_FragColor = texture2D(tex, clamp(c, 0.001, 0.999));
+  if (feather > 0.5) {   // ขอบจอจางหายไปกับฉากหลัง
+    vec2 e = smoothstep(0.0, 0.12, uv) * smoothstep(0.0, 0.12, 1.0 - uv);
+    gl_FragColor.a = e.x * e.y;
+  }
 }`;
 
 function shader(type, src){
@@ -230,13 +240,19 @@ const buttons = [
   { label: () => '10 »',  run: () => seekBy(10) },
   { label: () => 'ซูม −', run: () => zoomBy(1/1.2) },
   { label: () => 'ซูม +', run: () => zoomBy(1.2) },
-  { label: () => dome ? 'จอแบน' : '180°', run: () => { dome = !dome; zoom = 1; } },
+  { label: () => dome ? 'จอแบน' : '180°', run: () => { dome = !dome; immerse = false; zoom = 1; } },
   { label: () => '✕ ปิด', run: () => session.end() },
 ].map((b, i) => ({ ...b, x: 20 + i * 142, y: 120, w: BW }));
+let immerse = false;
+function toggleImmerse(){
+  immerse = !immerse; dome = immerse; zoom = immerse ? 0.85 : 1;
+  showUntil = 0;   // ซ่อนแผงทันที (กดไกปืนเพื่อเรียกกลับ)
+}
 const depthBy = d => { $('depth').value = Number($('depth').value) + d; };
 buttons.push(
   { x: 20,  y: 250, w: 300, label: () => 'ลึก −', run: () => depthBy(-10) },
-  { x: 704, y: 250, w: 300, label: () => 'ลึก +', run: () => depthBy(10) });
+  { x: 704, y: 250, w: 300, label: () => 'ลึก + (' + $('depth').value + ')', run: () => depthBy(10) },
+  { x: 362, y: 250, w: 300, label: () => immerse ? 'ออกดื่มด่ำ' : '★ ดื่มด่ำ', run: toggleImmerse });
 const over = (p, b) => p.x >= b.x && p.x <= b.x+b.w && p.y >= b.y && p.y <= b.y+115;
 let panelY = -1.1, hover = null;
 const time = t => Math.floor(t/60) + ':' + String(Math.floor(t%60)).padStart(2,'0');
@@ -258,7 +274,6 @@ function paintPanel(){
     ctx.fillStyle = on ? '#2d7ff9' : '#3a3a3a'; ctx.fillRect(b.x,b.y,b.w,115);
     ctx.fillStyle = '#fff'; ctx.fillText(b.label(), b.x+b.w/2, b.y+58);
   }
-  ctx.fillStyle = '#fff'; ctx.fillText('ความลึก ' + $('depth').value, 512, 308);
   if (hover) { ctx.beginPath(); ctx.arc(hover.x, hover.y, 10, 0, 7); ctx.fillStyle = '#ff0'; ctx.fill(); }
 }
 // ทิศของจอ (หมุนซ้ายขวา yaw, ก้มเงย pitch) ใช้ตอนลากย้ายจอ
@@ -328,7 +343,9 @@ async function enterVR(){
     s.updateRenderState({ baseLayer: layer });
     const space = await s.requestReferenceSpace('local');
     session = s; drag = null; keep();
-    s.onend = () => { session = null; hover = null; gl.bindFramebuffer(gl.FRAMEBUFFER, null); };
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    s.onend = () => { session = null; hover = null; gl.disable(gl.BLEND); gl.bindFramebuffer(gl.FRAMEBUFFER, null); };
     s.onselect = e => click(aim(e.frame, e.inputSource, space));  // ไกปืน = กดปุ่ม
     const pushed = new Set(), held = new Set();
     const frame = (t, xr) => {
@@ -394,10 +411,18 @@ async function enterVR(){
         gl.viewport(v.x, v.y, v.width, v.height);
         const world = mul(view.projectionMatrix, view.transform.inverse.matrix);
         const camera = mul(world, turn());   // หมุนจอและแผงไปตามที่ลากไว้
+        if (immerse) {
+          gl.uniform1f(loc('ui'), 3);
+          gl.uniform1f(loc('span'), Math.PI); gl.uniform1f(loc('hspan'), 2 * Math.PI);
+          quad(camera, 0);
+          gl.uniform1f(loc('ui'), 0);
+        }
+        gl.uniform1f(loc('feather'), immerse ? 1 : 0);
         gl.uniform1f(loc('span'), dome ? Math.min(Math.PI / aspect * zoom, 2.9) : 0);
         gl.uniform1f(loc('hspan'), Math.min(Math.PI * zoom, 6.2));
         quad(dome ? camera : mul(camera, model), view.eye === 'right' ? 1 : -1);
         gl.uniform1f(loc('span'), 0);
+        gl.uniform1f(loc('feather'), 0);
         if (!shown()) continue;
         gl.bindTexture(gl.TEXTURE_2D, panelTex);
         gl.uniform1f(loc('ui'), 1);
