@@ -54,7 +54,7 @@ void main(){
 
 // ความลึกเป็นการประมาณแบบง่าย: ล่างและกลางภาพ = ใกล้, บน = ไกล
 const fs = `precision mediump float;
-varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui, floorW, spotW, size, focus, map, ai, feather;
+varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui, floorW, spotW, size, focus, map, ai, feather, fit;
 uniform sampler2D depthTex;
 uniform vec2 spot;
 void main(){
@@ -70,6 +70,10 @@ void main(){
   bool split = vrEye == 0.0;
   float right = split ? step(0.5, uv.x) : step(0.0, vrEye);
   vec2 c = split ? vec2(fract(uv.x*2.0), uv.y) : uv;
+  if (split) {   // วิดีโอแนวตั้ง: วางกลางกรอบ 16:9 เว้นขอบดำซ้ายขวา
+    c.x = (c.x - 0.5) / fit + 0.5;
+    if (c.x < 0.0 || c.x > 1.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  }
   float center = 1.0 - clamp(distance(c, spot)/size, 0.0, 1.0);
   float d = floorW*smoothstep(0.1,1.0,c.y) + spotW*center;
   if (ai > 0.5) d = texture2D(depthTex, c).r;   // ความลึกจาก AI (ขาว = ใกล้)
@@ -119,7 +123,8 @@ const spot = { x: 0.5, y: 0.6 };
 canvas.onclick = e => {
   if (document.fullscreenElement) return;
   const r = canvas.getBoundingClientRect();
-  spot.x = (e.clientX - r.left) / r.width * 2 % 1;
+  const fit = video.videoHeight > video.videoWidth ? video.videoWidth / video.videoHeight * 9 / 16 : 1;
+  spot.x = Math.min(Math.max(((e.clientX - r.left) / r.width * 2 % 1 - 0.5) / fit + 0.5, 0), 1);
   spot.y = (e.clientY - r.top) / r.height;
 };
 // ===== AI ประเมินความลึก (Depth Anything V2 รุ่นเล็ก) รันในเครื่องนี้ =====
@@ -203,6 +208,7 @@ function upload(){
   gl.uniform1f(loc('strength'), $('depth').value / 1000);
   gl.uniform1f(loc('swap'), $('swap').checked ? -1 : 1);
   for (const id of ['floorW','spotW','size','focus']) gl.uniform1f(loc(id), $(id).value / 100);
+  gl.uniform1f(loc('fit'), video.videoHeight > video.videoWidth ? video.videoWidth / video.videoHeight * 9 / 16 : 1);
   gl.uniform1f(loc('map'), $('map').checked ? 1 : 0);
   gl.uniform1i(loc('depthTex'), 1);
   gl.uniform1f(loc('ai'), $('ai').checked && aiReady ? 1 : 0);
@@ -418,8 +424,10 @@ async function enterVR(){
           gl.uniform1f(loc('ui'), 0);
         }
         gl.uniform1f(loc('feather'), immerse ? 1 : 0);
-        gl.uniform1f(loc('span'), dome ? Math.min(Math.PI / aspect * zoom, 2.9) : 0);
-        gl.uniform1f(loc('hspan'), Math.min(Math.PI * zoom, 6.2));
+        // รักษาสัดส่วนภาพบนจอโค้ง ทั้งแนวนอนและแนวตั้ง
+        const wide = Math.min(Math.PI, 1.9 * aspect) * zoom;
+        gl.uniform1f(loc('span'), dome ? Math.min(wide / aspect, 2.9) : 0);
+        gl.uniform1f(loc('hspan'), Math.min(wide, 6.2));
         quad(dome ? camera : mul(camera, model), view.eye === 'right' ? 1 : -1);
         gl.uniform1f(loc('span'), 0);
         gl.uniform1f(loc('feather'), 0);
@@ -445,7 +453,8 @@ $('file').onchange = e => {
   aiReady = false;
   video.src = URL.createObjectURL(f);
   video.onloadedmetadata = () => {
-    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    if (video.videoHeight > video.videoWidth) { canvas.width = 1920; canvas.height = 1080; }
+    else { canvas.width = video.videoWidth; canvas.height = video.videoHeight; }
     video.play();
   };
   e.target.blur();
