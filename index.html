@@ -29,6 +29,8 @@ button{padding:6px 14px}
   <label>ระนาบจอ <input type="range" id="focus" min="0" max="100" value="45"></label>
   <label><input type="checkbox" id="map"> ดูแผนที่ความลึก (ขาว=ใกล้)</label>
   <button id="reset">ค่าเริ่มต้น</button>
+  <label><input type="checkbox" id="ai"> <b>AI แยกตัวคน</b></label>
+  <span id="aiState"></span>
 </div>
 <canvas id="view" width="1280" height="720"></canvas>
 <p>เลือกวิดีโอ แล้วกดเล่น (Space = เล่น/หยุด, F = เต็มจอ, Esc = ออก)</p>
@@ -52,7 +54,8 @@ void main(){
 
 // ความลึกเป็นการประมาณแบบง่าย: ล่างและกลางภาพ = ใกล้, บน = ไกล
 const fs = `precision mediump float;
-varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui, floorW, spotW, size, focus, map;
+varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui, floorW, spotW, size, focus, map, ai;
+uniform sampler2D depthTex;
 uniform vec2 spot;
 void main(){
   if (ui > 1.5) { gl_FragColor = vec4(1.0, 0.9, 0.0, 1.0); return; }  // ลำแสง
@@ -63,6 +66,7 @@ void main(){
   vec2 c = split ? vec2(fract(uv.x*2.0), uv.y) : uv;
   float center = 1.0 - clamp(distance(c, spot)/size, 0.0, 1.0);
   float d = floorW*smoothstep(0.1,1.0,c.y) + spotW*center;
+  if (ai > 0.5) d = texture2D(depthTex, c).r;   // ความลึกจาก AI (ขาว = ใกล้)
   float eye = mix(-1.0, 1.0, right) * swap;
   if (map > 0.5) { gl_FragColor = vec4(vec3(d), 1.0); return; }
   c.x += eye * (d - focus) * strength;
@@ -108,6 +112,65 @@ canvas.onclick = e => {
   spot.x = (e.clientX - r.left) / r.width * 2 % 1;
   spot.y = (e.clientY - r.top) / r.height;
 };
+// ===== AI ประเมินความลึก (Depth Anything V2 รุ่นเล็ก) รันในเครื่องนี้ =====
+let estimator = null, aiReady = false, loading = false, prev = null;
+const depthTex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE1);
+gl.bindTexture(gl.TEXTURE_2D, depthTex);
+[gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T].forEach(k => gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE));
+[gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER].forEach(k => gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR));
+gl.activeTexture(gl.TEXTURE0);
+gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+const small = document.createElement('canvas');
+const say = t => $('aiState').textContent = t;
+
+async function loadAI(){
+  loading = true; say('กำลังโหลด AI (ครั้งแรกนานหน่อย)...');
+  try {
+    const tf = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1');
+    const gpu = navigator.gpu && await navigator.gpu.requestAdapter();
+    if (!gpu) tf.env.backends.onnx.wasm.proxy = true;   // รันแยกเธรด หน้าเว็บไม่ค้าง
+    estimator = await tf.pipeline('depth-estimation', 'onnx-community/depth-anything-v2-small',
+      gpu ? { device: 'webgpu' } : { device: 'wasm', dtype: 'q8' });
+    const ip = estimator.processor.image_processor || estimator.processor;
+    ip.size = { width: 196, height: 196 };              // ภาพเล็กลง = เร็วขึ้น
+    estimator.RawImage = tf.RawImage;
+    say(gpu ? 'AI พร้อม (ใช้การ์ดจอ)' : 'AI พร้อม (ใช้ CPU จะช้า)');
+    depthLoop();
+  } catch (e) {
+    $('ai').checked = false; say('โหลด AI ไม่ได้: ' + e.message);
+  }
+  loading = false;
+}
+async function depthLoop(){
+  let wait = 200;
+  if ($('ai').checked && video.readyState >= 2) {
+    try {
+      const t0 = performance.now();
+      small.width = 256;
+      small.height = Math.round(256 * video.videoHeight / video.videoWidth);
+      small.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, small.width, small.height);
+      const { depth } = await estimator(estimator.RawImage.fromCanvas(small));
+      const data = new Uint8Array(depth.data);
+      // เฉลี่ยกับเฟรมก่อน ลดการกระพริบ (ถ้าฉากเปลี่ยนมากให้ใช้ค่าใหม่เลย)
+      if (prev && prev.length === data.length) {
+        for (let i=0;i<data.length;i++)
+          if (Math.abs(data[i]-prev[i]) < 60) data[i] = (data[i]*2 + prev[i]) / 3;
+      }
+      prev = data;
+      gl.activeTexture(gl.TEXTURE1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, depth.width, depth.height, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data);
+      gl.activeTexture(gl.TEXTURE0);
+      aiReady = true;
+      say('AI ใช้ ' + ((performance.now() - t0) / 1000).toFixed(2) + ' วินาที/ครั้ง');
+      // พักให้เครื่องเล่นวิดีโอ: พักอย่างน้อยครึ่งวินาที หรือ 2 เท่าของเวลาที่ AI ใช้
+      wait = Math.max(500, 2 * (performance.now() - t0));
+    } catch (e) { say('AI ผิดพลาด: ' + e.message); wait = 2000; }
+  }
+  setTimeout(depthLoop, wait);
+}
+$('ai').onchange = () => { if ($('ai').checked && !estimator && !loading) loadAI(); };
+
 $('reset').onclick = () => {
   for (const id of ['depth','floorW','spotW','size','focus']) $(id).value = $(id).defaultValue;
   spot.x = 0.5; spot.y = 0.6;
@@ -119,6 +182,8 @@ function upload(){
   gl.uniform1f(loc('swap'), $('swap').checked ? -1 : 1);
   for (const id of ['floorW','spotW','size','focus']) gl.uniform1f(loc(id), $(id).value / 100);
   gl.uniform1f(loc('map'), $('map').checked ? 1 : 0);
+  gl.uniform1i(loc('depthTex'), 1);
+  gl.uniform1f(loc('ai'), $('ai').checked && aiReady ? 1 : 0);
   gl.uniform2f(loc('spot'), spot.x, spot.y);
   return true;
 }
@@ -340,6 +405,7 @@ const toggle = () => video.paused ? video.play() : video.pause();
 const full = () => canvas.requestFullscreen();
 $('file').onchange = e => {
   const f = e.target.files[0]; if (!f) return;
+  aiReady = false; prev = null;
   video.src = URL.createObjectURL(f);
   video.onloadedmetadata = () => {
     canvas.width = video.videoWidth; canvas.height = video.videoHeight;
