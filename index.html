@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SBS Player</title>
+<style>
+body{margin:0;background:#111;color:#eee;font-family:sans-serif;text-align:center}
+.bar{padding:10px;display:flex;gap:14px;flex-wrap:wrap;justify-content:center;align-items:center}
+canvas{max-width:100%;max-height:80vh;background:#000}
+canvas:fullscreen{width:100%;height:100%;max-height:none;object-fit:contain}
+button{padding:6px 14px}
+</style>
+</head>
+<body>
+<div class="bar">
+  <input type="file" id="file" accept="video/*">
+  <button id="play">เล่น / หยุด</button>
+  <label>ความลึก <input type="range" id="depth" min="0" max="30" value="12"></label>
+  <label><input type="checkbox" id="swap"> สลับตา</label>
+  <button id="full">เต็มจอ</button>
+  <button id="vr">ดูแบบ VR</button>
+  <button id="rec">บันทึกเป็นไฟล์ SBS</button>
+</div>
+<canvas id="view" width="1280" height="720"></canvas>
+<p>เลือกวิดีโอ แล้วกดเล่น (Space = เล่น/หยุด, F = เต็มจอ, Esc = ออก)</p>
+<video id="video" loop playsinline hidden></video>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), canvas = $('view');
+const gl = canvas.getContext('webgl');
+if (!gl) alert('เบราว์เซอร์นี้ไม่รองรับ WebGL');
+
+const vs = `attribute vec2 p; uniform mat4 m; varying vec2 uv;
+void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = m * vec4(p,0.,1.); }`;
+
+// ความลึกเป็นการประมาณแบบง่าย: ล่างและกลางภาพ = ใกล้, บน = ไกล
+const fs = `precision mediump float;
+varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye;
+void main(){
+  // vrEye = 0: แบ่ง 2 จอ, -1: ตาซ้าย, 1: ตาขวา
+  bool split = vrEye == 0.0;
+  float right = split ? step(0.5, uv.x) : step(0.0, vrEye);
+  vec2 c = split ? vec2(fract(uv.x*2.0), uv.y) : uv;
+  float center = 1.0 - clamp(distance(c, vec2(0.5,0.6))*1.6, 0.0, 1.0);
+  float d = 0.6*smoothstep(0.1,1.0,c.y) + 0.4*center;
+  float eye = mix(-1.0, 1.0, right) * swap;
+  c.x += eye * (d - 0.45) * strength;
+  gl_FragColor = texture2D(tex, clamp(c, 0.001, 0.999));
+}`;
+
+function shader(type, src){
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(s);
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(prog); gl.useProgram(prog);
+
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+const p = gl.getAttribLocation(prog, 'p');
+gl.enableVertexAttribArray(p);
+gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+
+gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+[gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T].forEach(k => gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE));
+[gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER].forEach(k => gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR));
+
+const loc = n => gl.getUniformLocation(prog, n);
+const identity = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+
+function upload(){
+  if (video.readyState < 2) return false;
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+  gl.uniform1f(loc('strength'), $('depth').value / 1000);
+  gl.uniform1f(loc('swap'), $('swap').checked ? -1 : 1);
+  return true;
+}
+function quad(matrix, eye){
+  gl.uniformMatrix4fv(loc('m'), false, matrix);
+  gl.uniform1f(loc('vrEye'), eye);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+let session = null;
+function draw(){
+  if (!session && upload()) {
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    quad(identity, 0);
+  }
+  requestAnimationFrame(draw);
+}
+draw();
+
+// ผลคูณเมทริกซ์ 4x4 แบบ column-major
+function mul(a, b){
+  const o = new Float32Array(16);
+  for (let c=0;c<4;c++) for (let r=0;r<4;r++)
+    for (let k=0;k<4;k++) o[c*4+r] += a[k*4+r]*b[c*4+k];
+  return o;
+}
+async function enterVR(){
+  if (!video.src) return alert('เลือกวิดีโอก่อน');
+  if (!navigator.xr) return alert('เบราว์เซอร์นี้ไม่รองรับ WebXR หรือหน้าเว็บไม่ใช่ HTTPS');
+  try {
+    video.play();
+    const s = await navigator.xr.requestSession('immersive-vr');
+    await gl.makeXRCompatible();
+    const layer = new XRWebGLLayer(s, gl, {
+      framebufferScaleFactor: XRWebGLLayer.getNativeFramebufferScaleFactor(s)
+    });
+    s.updateRenderState({ baseLayer: layer });
+    const space = await s.requestReferenceSpace('local');
+    session = s;
+    s.onend = () => { session = null; gl.bindFramebuffer(gl.FRAMEBUFFER, null); };
+    s.onselect = toggle;   // กดไกปืนคอนโทรลเลอร์ = เล่น/หยุด
+    const frame = (t, xr) => {
+      s.requestAnimationFrame(frame);
+      const pose = xr.getViewerPose(space);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.clearColor(0,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
+      if (!pose || !upload()) return;
+      // จอกว้าง 3 เมตร ห่าง 2.5 เมตร
+      const w = 1.5, h = w * video.videoHeight / video.videoWidth;
+      const model = new Float32Array([w,0,0,0, 0,h,0,0, 0,0,1,0, 0,0,-2.5,1]);
+      for (const view of pose.views) {
+        const v = layer.getViewport(view);
+        gl.viewport(v.x, v.y, v.width, v.height);
+        quad(mul(view.projectionMatrix, mul(view.transform.inverse.matrix, model)),
+             view.eye === 'right' ? 1 : -1);
+      }
+    };
+    s.requestAnimationFrame(frame);
+  } catch (err) { alert('เข้า VR ไม่ได้: ' + err.message); }
+}
+$('vr').onclick = enterVR;
+
+const toggle = () => video.paused ? video.play() : video.pause();
+const full = () => canvas.requestFullscreen();
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  video.src = URL.createObjectURL(f);
+  video.onloadedmetadata = () => {
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    video.play();
+  };
+  e.target.blur();
+};
+// บันทึกภาพบนจอ + เสียง ใช้เวลาเท่าความยาวคลิป
+let recorder = null;
+$('rec').onclick = async () => {
+  if (recorder) return recorder.stop();   // กดซ้ำ = หยุดและเซฟ
+  if (!video.src) return alert('เลือกวิดีโอก่อน');
+  video.pause(); video.loop = false;
+  if (video.currentTime > 0) {
+    await new Promise(r => { video.onseeked = r; video.currentTime = 0; });
+  }
+  await video.play();
+  const stream = canvas.captureStream(30);
+  if (video.captureStream) video.captureStream().getAudioTracks().forEach(t => stream.addTrack(t));
+  const type = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm']
+    .find(t => MediaRecorder.isTypeSupported(t));
+  const parts = [];
+  const name = $('file').files[0].name.replace(/\.[^.]+$/, '');
+  recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 10000000 });
+  recorder.ondataavailable = e => parts.push(e.data);
+  recorder.onstop = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(parts, { type }));
+    a.download = name + '_SBS.' + (type.includes('mp4') ? 'mp4' : 'webm');
+    a.click();
+    recorder = null; video.onended = null; video.loop = true; video.pause();
+    $('rec').textContent = 'บันทึกเป็นไฟล์ SBS';
+  };
+  video.onended = () => recorder.stop();
+  recorder.start(1000);
+  $('rec').textContent = 'กำลังบันทึก... (กดเพื่อหยุด)';
+};
+$('play').onclick = toggle;
+$('full').onclick = full;
+document.onkeydown = e => {
+  if (e.code === 'Space') { e.preventDefault(); toggle(); }
+  if (e.code === 'KeyF') full();
+};
+</script>
+</body>
+</html>
