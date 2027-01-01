@@ -22,6 +22,14 @@ button{padding:6px 14px}
   <button id="vr">ดูแบบ VR</button>
   <button id="rec">บันทึกเป็นไฟล์ SBS</button>
 </div>
+<div class="bar">
+  <label>พื้นล่างอยู่ใกล้ <input type="range" id="floorW" min="0" max="100" value="60"></label>
+  <label>จุดเด่นลอยออก <input type="range" id="spotW" min="0" max="100" value="40"></label>
+  <label>ขนาดจุดเด่น <input type="range" id="size" min="10" max="100" value="62"></label>
+  <label>ระนาบจอ <input type="range" id="focus" min="0" max="100" value="45"></label>
+  <label><input type="checkbox" id="map"> ดูแผนที่ความลึก (ขาว=ใกล้)</label>
+  <button id="reset">ค่าเริ่มต้น</button>
+</div>
 <canvas id="view" width="1280" height="720"></canvas>
 <p>เลือกวิดีโอ แล้วกดเล่น (Space = เล่น/หยุด, F = เต็มจอ, Esc = ออก)</p>
 <video id="video" loop playsinline hidden></video>
@@ -44,7 +52,8 @@ void main(){
 
 // ความลึกเป็นการประมาณแบบง่าย: ล่างและกลางภาพ = ใกล้, บน = ไกล
 const fs = `precision mediump float;
-varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui;
+varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui, floorW, spotW, size, focus, map;
+uniform vec2 spot;
 void main(){
   if (ui > 1.5) { gl_FragColor = vec4(1.0, 0.9, 0.0, 1.0); return; }  // ลำแสง
   if (ui > 0.5) { gl_FragColor = texture2D(tex, uv); return; }
@@ -52,10 +61,11 @@ void main(){
   bool split = vrEye == 0.0;
   float right = split ? step(0.5, uv.x) : step(0.0, vrEye);
   vec2 c = split ? vec2(fract(uv.x*2.0), uv.y) : uv;
-  float center = 1.0 - clamp(distance(c, vec2(0.5,0.6))*1.6, 0.0, 1.0);
-  float d = 0.6*smoothstep(0.1,1.0,c.y) + 0.4*center;
+  float center = 1.0 - clamp(distance(c, spot)/size, 0.0, 1.0);
+  float d = floorW*smoothstep(0.1,1.0,c.y) + spotW*center;
   float eye = mix(-1.0, 1.0, right) * swap;
-  c.x += eye * (d - 0.45) * strength;
+  if (map > 0.5) { gl_FragColor = vec4(vec3(d), 1.0); return; }
+  c.x += eye * (d - focus) * strength;
   gl_FragColor = texture2D(tex, clamp(c, 0.001, 0.999));
 }`;
 
@@ -90,11 +100,26 @@ gl.bindTexture(gl.TEXTURE_2D, tex);
 const loc = n => gl.getUniformLocation(prog, n);
 const identity = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 
+// จุดเด่น: คลิกบนภาพเพื่อย้าย
+const spot = { x: 0.5, y: 0.6 };
+canvas.onclick = e => {
+  if (document.fullscreenElement) return;
+  const r = canvas.getBoundingClientRect();
+  spot.x = (e.clientX - r.left) / r.width * 2 % 1;
+  spot.y = (e.clientY - r.top) / r.height;
+};
+$('reset').onclick = () => {
+  for (const id of ['depth','floorW','spotW','size','focus']) $(id).value = $(id).defaultValue;
+  spot.x = 0.5; spot.y = 0.6;
+};
 function upload(){
   if (video.readyState < 2) return false;
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
   gl.uniform1f(loc('strength'), $('depth').value / 1000);
   gl.uniform1f(loc('swap'), $('swap').checked ? -1 : 1);
+  for (const id of ['floorW','spotW','size','focus']) gl.uniform1f(loc(id), $(id).value / 100);
+  gl.uniform1f(loc('map'), $('map').checked ? 1 : 0);
+  gl.uniform2f(loc('spot'), spot.x, spot.y);
   return true;
 }
 function quad(matrix, eye){
