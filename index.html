@@ -36,8 +36,9 @@ void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = m * vec4(p,0.,1.
 
 // ความลึกเป็นการประมาณแบบง่าย: ล่างและกลางภาพ = ใกล้, บน = ไกล
 const fs = `precision mediump float;
-varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye;
+varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui;
 void main(){
+  if (ui > 0.5) { gl_FragColor = texture2D(tex, uv); return; }
   // vrEye = 0: แบ่ง 2 จอ, -1: ตาซ้าย, 1: ตาขวา
   bool split = vrEye == 0.0;
   float right = split ? step(0.5, uv.x) : step(0.0, vrEye);
@@ -65,9 +66,12 @@ const p = gl.getAttribLocation(prog, 'p');
 gl.enableVertexAttribArray(p);
 gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
 
-gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+const videoTex = gl.createTexture(), panelTex = gl.createTexture();
+[panelTex, videoTex].forEach(tex => {
+gl.bindTexture(gl.TEXTURE_2D, tex);
 [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T].forEach(k => gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE));
 [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER].forEach(k => gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR));
+});
 
 const loc = n => gl.getUniformLocation(prog, n);
 const identity = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
@@ -95,6 +99,57 @@ function draw(){
 }
 draw();
 
+// ===== แผงควบคุมในโหมด VR =====
+const Z = -2.4;   // ระยะของแผง (เมตร)
+const panel = document.createElement('canvas');
+panel.width = 1024; panel.height = 256;
+const ctx = panel.getContext('2d');
+const buttons = [
+  { x: 20,  label: '« 10 วิ',  run: () => seekBy(-10) },
+  { x: 272, label: 'เล่น/หยุด', run: () => toggle() },
+  { x: 524, label: '10 วิ »',  run: () => seekBy(10) },
+  { x: 776, label: '✕ ปิด VR', run: () => session.end() },
+];
+let panelY = -1.1, hover = null;
+const time = t => Math.floor(t/60) + ':' + String(Math.floor(t%60)).padStart(2,'0');
+function seekTo(t){
+  if (video.duration) video.currentTime = Math.min(Math.max(t, 0), video.duration - 0.1);
+}
+const seekBy = d => seekTo(video.currentTime + d);
+
+function paintPanel(){
+  ctx.fillStyle = '#1c1c1c'; ctx.fillRect(0,0,1024,256);
+  const done = video.duration ? video.currentTime / video.duration : 0;
+  ctx.fillStyle = '#555'; ctx.fillRect(20,25,984,60);
+  ctx.fillStyle = '#2d7ff9'; ctx.fillRect(20,25,984*done,60);
+  ctx.font = '36px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#fff';
+  ctx.fillText(time(video.currentTime) + ' / ' + time(video.duration || 0), 512, 55);
+  for (const b of buttons) {
+    const on = hover && hover.y > 115 && hover.x >= b.x && hover.x <= b.x+228;
+    ctx.fillStyle = on ? '#2d7ff9' : '#3a3a3a'; ctx.fillRect(b.x,120,228,115);
+    ctx.fillStyle = '#fff'; ctx.fillText(b.label, b.x+114, 178);
+  }
+  if (hover) { ctx.beginPath(); ctx.arc(hover.x, hover.y, 10, 0, 7); ctx.fillStyle = '#ff0'; ctx.fill(); }
+}
+// หาจุดที่ลำแสงคอนโทรลเลอร์ชี้บนแผง
+function aim(xrFrame, source, space){
+  const pose = xrFrame.getPose(source.targetRaySpace, space);
+  if (!pose) return null;
+  const m = pose.transform.matrix;
+  const dz = -m[10], t = (Z - m[14]) / dz;
+  if (!(t > 0)) return null;
+  const x = (m[12] - m[8]*t + 1) / 2 * 1024;
+  const y = (panelY + 0.25 - (m[13] - m[9]*t)) / 0.5 * 256;
+  return x >= 0 && x <= 1024 && y >= 0 && y <= 256 ? { x, y } : null;
+}
+function click(hit){
+  if (!hit) return toggle();   // กดนอกแผง = เล่น/หยุด
+  if (hit.y < 100) return seekTo((hit.x - 20) / 984 * video.duration);
+  const b = buttons.find(b => hit.y > 115 && hit.x >= b.x && hit.x <= b.x+228);
+  if (b) b.run();
+}
+
 // ผลคูณเมทริกซ์ 4x4 แบบ column-major
 function mul(a, b){
   const o = new Float32Array(16);
@@ -115,22 +170,46 @@ async function enterVR(){
     s.updateRenderState({ baseLayer: layer });
     const space = await s.requestReferenceSpace('local');
     session = s;
-    s.onend = () => { session = null; gl.bindFramebuffer(gl.FRAMEBUFFER, null); };
-    s.onselect = toggle;   // กดไกปืนคอนโทรลเลอร์ = เล่น/หยุด
+    s.onend = () => { session = null; hover = null; gl.bindFramebuffer(gl.FRAMEBUFFER, null); };
+    s.onselect = e => click(aim(e.frame, e.inputSource, space));  // ไกปืน = กดปุ่ม
+    s.onsqueezestart = () => s.end();                              // ปุ่มบีบข้างด้าม = ออก
+    const pushed = new Set();
     const frame = (t, xr) => {
       s.requestAnimationFrame(frame);
       const pose = xr.getViewerPose(space);
       gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
       gl.clearColor(0,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
       if (!pose || !upload()) return;
+      hover = null;
+      for (const src of s.inputSources) {
+        hover = aim(xr, src, space) || hover;
+        // โยกจอยสติ๊กซ้าย/ขวา = ย้อน/ข้าม 10 วินาที
+        const a = src.gamepad ? src.gamepad.axes[2] || 0 : 0;
+        if (Math.abs(a) < 0.3) pushed.delete(src.handedness);
+        else if (Math.abs(a) > 0.7 && !pushed.has(src.handedness)) {
+          pushed.add(src.handedness); seekBy(a > 0 ? 10 : -10);
+        }
+      }
+      paintPanel();
+      gl.bindTexture(gl.TEXTURE_2D, panelTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, panel);
+      gl.bindTexture(gl.TEXTURE_2D, videoTex);
       // จอกว้าง 3 เมตร ห่าง 2.5 เมตร
-      const w = 1.5, h = w * video.videoHeight / video.videoWidth;
+      const aspect = video.videoWidth / video.videoHeight;
+      const h = Math.min(1.5 / aspect, 0.9), w = h * aspect;
+      panelY = -h - 0.3;
+      const bar = new Float32Array([1,0,0,0, 0,0.25,0,0, 0,0,1,0, 0,panelY,Z,1]);
       const model = new Float32Array([w,0,0,0, 0,h,0,0, 0,0,1,0, 0,0,-2.5,1]);
       for (const view of pose.views) {
         const v = layer.getViewport(view);
         gl.viewport(v.x, v.y, v.width, v.height);
         quad(mul(view.projectionMatrix, mul(view.transform.inverse.matrix, model)),
              view.eye === 'right' ? 1 : -1);
+        gl.bindTexture(gl.TEXTURE_2D, panelTex);
+        gl.uniform1f(loc('ui'), 1);
+        quad(mul(view.projectionMatrix, mul(view.transform.inverse.matrix, bar)), 0);
+        gl.uniform1f(loc('ui'), 0);
+        gl.bindTexture(gl.TEXTURE_2D, videoTex);
       }
     };
     s.requestAnimationFrame(frame);
