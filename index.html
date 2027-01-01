@@ -31,8 +31,16 @@ const video = $('video'), canvas = $('view');
 const gl = canvas.getContext('webgl');
 if (!gl) alert('เบราว์เซอร์นี้ไม่รองรับ WebGL');
 
-const vs = `attribute vec2 p; uniform mat4 m; varying vec2 uv;
-void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = m * vec4(p,0.,1.); }`;
+const vs = `attribute vec2 p; uniform mat4 m; uniform float span; varying vec2 uv;
+void main(){
+  uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5);
+  vec3 pos = vec3(p, 0.);
+  if (span > 0.0) {   // จอโค้ง 180 องศา รัศมี 3 เมตร (span = มุมแนวตั้ง)
+    float lon = p.x * 1.570796, lat = p.y * span * 0.5;
+    pos = 3.0 * vec3(cos(lat)*sin(lon), sin(lat), -cos(lat)*cos(lon));
+  }
+  gl_Position = m * vec4(pos, 1.);
+}`;
 
 // ความลึกเป็นการประมาณแบบง่าย: ล่างและกลางภาพ = ใกล้, บน = ไกล
 const fs = `precision mediump float;
@@ -61,7 +69,12 @@ gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
 gl.linkProgram(prog); gl.useProgram(prog);
 
 gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+// ตาราง 64x32 ช่อง เพื่อให้ดัดเป็นจอโค้งได้
+const COLS = 64, ROWS = 32, grid = [];
+for (let y=0;y<ROWS;y++) for (let x=0;x<COLS;x++)
+  for (const [i,j] of [[0,0],[1,0],[0,1],[0,1],[1,0],[1,1]])
+    grid.push((x+i)/COLS*2-1, (y+j)/ROWS*2-1);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(grid), gl.STATIC_DRAW);
 const p = gl.getAttribLocation(prog, 'p');
 gl.enableVertexAttribArray(p);
 gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
@@ -86,7 +99,7 @@ function upload(){
 function quad(matrix, eye){
   gl.uniformMatrix4fv(loc('m'), false, matrix);
   gl.uniform1f(loc('vrEye'), eye);
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.drawArrays(gl.TRIANGLES, 0, grid.length / 2);
 }
 
 let session = null;
@@ -104,11 +117,14 @@ const Z = -2.4;   // ระยะของแผง (เมตร)
 const panel = document.createElement('canvas');
 panel.width = 1024; panel.height = 256;
 const ctx = panel.getContext('2d');
+let dome = false;
+const BW = 188;   // ความกว้างปุ่ม
 const buttons = [
-  { x: 20,  label: '« 10 วิ',  run: () => seekBy(-10) },
-  { x: 272, label: 'เล่น/หยุด', run: () => toggle() },
-  { x: 524, label: '10 วิ »',  run: () => seekBy(10) },
-  { x: 776, label: '✕ ปิด VR', run: () => session.end() },
+  { x: 20,  label: () => '« 10 วิ',  run: () => seekBy(-10) },
+  { x: 216, label: () => 'เล่น/หยุด', run: () => toggle() },
+  { x: 412, label: () => '10 วิ »',  run: () => seekBy(10) },
+  { x: 608, label: () => dome ? 'จอแบน' : 'โค้ง 180°', run: () => { dome = !dome; } },
+  { x: 804, label: () => '✕ ปิด VR', run: () => session.end() },
 ];
 let panelY = -1.1, hover = null;
 const time = t => Math.floor(t/60) + ':' + String(Math.floor(t%60)).padStart(2,'0');
@@ -126,9 +142,9 @@ function paintPanel(){
   ctx.fillStyle = '#fff';
   ctx.fillText(time(video.currentTime) + ' / ' + time(video.duration || 0), 512, 55);
   for (const b of buttons) {
-    const on = hover && hover.y > 115 && hover.x >= b.x && hover.x <= b.x+228;
-    ctx.fillStyle = on ? '#2d7ff9' : '#3a3a3a'; ctx.fillRect(b.x,120,228,115);
-    ctx.fillStyle = '#fff'; ctx.fillText(b.label, b.x+114, 178);
+    const on = hover && hover.y > 115 && hover.x >= b.x && hover.x <= b.x+BW;
+    ctx.fillStyle = on ? '#2d7ff9' : '#3a3a3a'; ctx.fillRect(b.x,120,BW,115);
+    ctx.fillStyle = '#fff'; ctx.fillText(b.label(), b.x+BW/2, 178);
   }
   if (hover) { ctx.beginPath(); ctx.arc(hover.x, hover.y, 10, 0, 7); ctx.fillStyle = '#ff0'; ctx.fill(); }
 }
@@ -146,7 +162,7 @@ function aim(xrFrame, source, space){
 function click(hit){
   if (!hit) return toggle();   // กดนอกแผง = เล่น/หยุด
   if (hit.y < 100) return seekTo((hit.x - 20) / 984 * video.duration);
-  const b = buttons.find(b => hit.y > 115 && hit.x >= b.x && hit.x <= b.x+228);
+  const b = buttons.find(b => hit.y > 115 && hit.x >= b.x && hit.x <= b.x+BW);
   if (b) b.run();
 }
 
@@ -197,14 +213,16 @@ async function enterVR(){
       // จอกว้าง 3 เมตร ห่าง 2.5 เมตร
       const aspect = video.videoWidth / video.videoHeight;
       const h = Math.min(1.5 / aspect, 0.9), w = h * aspect;
-      panelY = -h - 0.3;
+      panelY = dome ? -1.1 : -h - 0.3;
       const bar = new Float32Array([1,0,0,0, 0,0.25,0,0, 0,0,1,0, 0,panelY,Z,1]);
       const model = new Float32Array([w,0,0,0, 0,h,0,0, 0,0,1,0, 0,0,-2.5,1]);
       for (const view of pose.views) {
         const v = layer.getViewport(view);
         gl.viewport(v.x, v.y, v.width, v.height);
-        quad(mul(view.projectionMatrix, mul(view.transform.inverse.matrix, model)),
-             view.eye === 'right' ? 1 : -1);
+        const camera = mul(view.projectionMatrix, view.transform.inverse.matrix);
+        gl.uniform1f(loc('span'), dome ? Math.min(Math.PI / aspect, 2.6) : 0);
+        quad(dome ? camera : mul(camera, model), view.eye === 'right' ? 1 : -1);
+        gl.uniform1f(loc('span'), 0);
         gl.bindTexture(gl.TEXTURE_2D, panelTex);
         gl.uniform1f(loc('ui'), 1);
         quad(mul(view.projectionMatrix, mul(view.transform.inverse.matrix, bar)), 0);
