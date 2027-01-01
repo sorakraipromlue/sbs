@@ -16,7 +16,7 @@ button{padding:6px 14px}
 <div class="bar">
   <input type="file" id="file" accept="video/*">
   <button id="play">เล่น / หยุด</button>
-  <label>ความลึก <input type="range" id="depth" min="0" max="30" value="12"></label>
+  <label>ความลึก <input type="range" id="depth" min="0" max="90" value="35"></label>
   <label><input type="checkbox" id="swap"> สลับตา</label>
   <button id="full">เต็มจอ</button>
   <button id="vr">ดูแบบ VR</button>
@@ -116,7 +116,7 @@ draw();
 // ===== แผงควบคุมในโหมด VR =====
 const Z = -2.4;   // ระยะของแผง (เมตร)
 const panel = document.createElement('canvas');
-panel.width = 1024; panel.height = 256;
+panel.width = 1024; panel.height = 384;
 const ctx = panel.getContext('2d');
 let dome = false;
 const BW = 134;   // ความกว้างปุ่ม
@@ -130,7 +130,12 @@ const buttons = [
   { label: () => 'ซูม +', run: () => zoomBy(1.2) },
   { label: () => dome ? 'จอแบน' : '180°', run: () => { dome = !dome; zoom = 1; } },
   { label: () => '✕ ปิด', run: () => session.end() },
-].map((b, i) => ({ ...b, x: 20 + i * 142 }));
+].map((b, i) => ({ ...b, x: 20 + i * 142, y: 120, w: BW }));
+const depthBy = d => { $('depth').value = Number($('depth').value) + d; };
+buttons.push(
+  { x: 20,  y: 250, w: 300, label: () => 'ลึก −', run: () => depthBy(-10) },
+  { x: 704, y: 250, w: 300, label: () => 'ลึก +', run: () => depthBy(10) });
+const over = (p, b) => p.x >= b.x && p.x <= b.x+b.w && p.y >= b.y && p.y <= b.y+115;
 let panelY = -1.1, hover = null;
 const time = t => Math.floor(t/60) + ':' + String(Math.floor(t%60)).padStart(2,'0');
 function seekTo(t){
@@ -139,7 +144,7 @@ function seekTo(t){
 const seekBy = d => seekTo(video.currentTime + d);
 
 function paintPanel(){
-  ctx.fillStyle = '#1c1c1c'; ctx.fillRect(0,0,1024,256);
+  ctx.fillStyle = '#1c1c1c'; ctx.fillRect(0,0,1024,384);
   const done = video.duration ? video.currentTime / video.duration : 0;
   ctx.fillStyle = '#555'; ctx.fillRect(20,25,984,60);
   ctx.fillStyle = '#2d7ff9'; ctx.fillRect(20,25,984*done,60);
@@ -147,10 +152,11 @@ function paintPanel(){
   ctx.fillStyle = '#fff';
   ctx.fillText(time(video.currentTime) + ' / ' + time(video.duration || 0), 512, 55);
   for (const b of buttons) {
-    const on = hover && hover.y > 115 && hover.x >= b.x && hover.x <= b.x+BW;
-    ctx.fillStyle = on ? '#2d7ff9' : '#3a3a3a'; ctx.fillRect(b.x,120,BW,115);
-    ctx.fillStyle = '#fff'; ctx.fillText(b.label(), b.x+BW/2, 178);
+    const on = hover && over(hover, b);
+    ctx.fillStyle = on ? '#2d7ff9' : '#3a3a3a'; ctx.fillRect(b.x,b.y,b.w,115);
+    ctx.fillStyle = '#fff'; ctx.fillText(b.label(), b.x+b.w/2, b.y+58);
   }
+  ctx.fillStyle = '#fff'; ctx.fillText('ความลึก ' + $('depth').value, 512, 308);
   if (hover) { ctx.beginPath(); ctx.arc(hover.x, hover.y, 10, 0, 7); ctx.fillStyle = '#ff0'; ctx.fill(); }
 }
 // ทิศของจอ (หมุนซ้ายขวา yaw, ก้มเงย pitch) ใช้ตอนลากย้ายจอ
@@ -174,8 +180,8 @@ function aim(xrFrame, source, space){
   const dz = -m[10], t = (Z - m[14]) / dz;
   if (!(t > 0)) return null;
   const x = (m[12] - m[8]*t + 1) / 2 * 1024;
-  const y = (panelY + 0.25 - (m[13] - m[9]*t)) / 0.5 * 256;
-  return x >= 0 && x <= 1024 && y >= 0 && y <= 256 ? { x, y } : null;
+  const y = (panelY + 0.375 - (m[13] - m[9]*t)) / 0.75 * 384;
+  return x >= 0 && x <= 1024 && y >= 0 && y <= 384 ? { x, y } : null;
 }
 // เมทริกซ์ของแถบบางๆ ที่ใช้เป็นลำแสงจากคอนโทรลเลอร์
 function laser(m, len){
@@ -196,7 +202,7 @@ function click(hit){
   if (!hit) { showUntil = 0; return; }        // กดนอกแผง = ซ่อนทันที
   keep();
   if (hit.y < 100) return seekTo((hit.x - 20) / 984 * video.duration);
-  const b = buttons.find(b => hit.y > 115 && hit.x >= b.x && hit.x <= b.x+BW);
+  const b = buttons.find(b => over(hit, b));
   if (b) b.run();
 }
 
@@ -278,8 +284,8 @@ async function enterVR(){
       const aspect = video.videoWidth / video.videoHeight;
       const base = Math.min(1.5 / aspect, 0.9);
       const h = base * zoom, w = h * aspect;
-      panelY = dome ? -1.1 : Math.max(-h - 0.3, -1.2);
-      const bar = new Float32Array([1,0,0,0, 0,0.25,0,0, 0,0,1,0, 0,panelY,Z,1]);
+      panelY = dome ? -1.2 : Math.max(-h - 0.43, -1.3);
+      const bar = new Float32Array([1,0,0,0, 0,0.375,0,0, 0,0,1,0, 0,panelY,Z,1]);
       const model = new Float32Array([w,0,0,0, 0,h,0,0, 0,0,1,0, 0,0,-2.5,1]);
       for (const view of pose.views) {
         const v = layer.getViewport(view);
