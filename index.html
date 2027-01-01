@@ -14,7 +14,8 @@ button{padding:6px 14px}
 </head>
 <body>
 <div class="bar">
-  <input type="file" id="file" accept="video/*">
+  <label>วิดีโอ <input type="file" id="file" accept="video/*"></label>
+  <label>ซับ (.srt) <input type="file" id="subFile" accept=".srt,.vtt"></label>
   <button id="play">เล่น / หยุด</button>
   <label>ความลึก <input type="range" id="depth" min="0" max="90" value="35"></label>
   <label><input type="checkbox" id="swap"> สลับตา</label>
@@ -55,7 +56,8 @@ void main(){
 // ความลึกเป็นการประมาณแบบง่าย: ล่างและกลางภาพ = ใกล้, บน = ไกล
 const fs = `precision mediump float;
 varying vec2 uv; uniform sampler2D tex; uniform float strength, swap, vrEye, ui, floorW, spotW, size, focus, map, ai, feather, fit;
-uniform sampler2D depthTex;
+uniform sampler2D depthTex, subTex;
+uniform float hasSub;
 uniform vec2 spot;
 void main(){
   if (ui > 2.5) {   // ฉากหลังรอบตัว: สีเบลอๆ หรี่ลงจากวิดีโอ
@@ -74,6 +76,7 @@ void main(){
     c.x = (c.x - 0.5) / fit + 0.5;
     if (c.x < 0.0 || c.x > 1.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
   }
+  vec2 flatPos = c;   // ตำแหน่งก่อนเลื่อนตามความลึก ใช้วางซับให้คมและไม่บิด
   float center = 1.0 - clamp(distance(c, spot)/size, 0.0, 1.0);
   float d = floorW*smoothstep(0.1,1.0,c.y) + spotW*center;
   if (ai > 0.5) d = texture2D(depthTex, c).r;   // ความลึกจาก AI (ขาว = ใกล้)
@@ -84,6 +87,10 @@ void main(){
   if (feather > 0.5) {   // ขอบจอจางหายไปกับฉากหลัง
     vec2 e = smoothstep(0.0, 0.12, uv) * smoothstep(0.0, 0.12, 1.0 - uv);
     gl_FragColor.a = e.x * e.y;
+  }
+  if (hasSub > 0.5) {
+    vec4 t = texture2D(subTex, flatPos);
+    gl_FragColor = vec4(mix(gl_FragColor.rgb, t.rgb, t.a), max(gl_FragColor.a, t.a));
   }
 }`;
 
@@ -202,6 +209,62 @@ $('reset').onclick = () => {
   for (const id of ['depth','floorW','spotW','size','focus']) $(id).value = $(id).defaultValue;
   spot.x = 0.5; spot.y = 0.6;
 };
+// ===== ซับไตเติล =====
+let cues = [], cueText = '';
+const subCanvas = document.createElement('canvas');
+const subTex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE2);
+gl.bindTexture(gl.TEXTURE_2D, subTex);
+[gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T].forEach(k => gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE));
+[gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER].forEach(k => gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR));
+gl.activeTexture(gl.TEXTURE0);
+
+function parseSubs(text){
+  const sec = t => t.replace(',', '.').split(':').reduce((a, v) => a*60 + Number(v), 0);
+  return text.replace(/\r/g, '').split(/\n\n+/).map(block => {
+    const lines = block.split('\n');
+    const i = lines.findIndex(l => l.includes('-->'));
+    if (i < 0) return null;
+    const [from, to] = lines[i].split('-->').map(t => sec(t.trim().split(' ')[0]));
+    return { from, to, text: lines.slice(i+1).join('\n').replace(/<[^>]*>/g, '').trim() };
+  }).filter(c => c && c.text);
+}
+$('subFile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const bytes = await f.arrayBuffer();
+  let text = new TextDecoder('utf-8').decode(bytes);
+  if (text.includes('\uFFFD')) text = new TextDecoder('windows-874').decode(bytes);   // ซับไทยแบบเก่า
+  cues = parseSubs(text); cueText = '';
+  if (!cues.length) alert('อ่านซับไม่ได้ ตรวจว่าเป็นไฟล์ .srt');
+};
+function updateSub(){
+  const t = video.currentTime;
+  const cue = cues.find(c => t >= c.from && t < c.to);
+  const text = cue ? cue.text : '';
+  if (text === cueText) return;
+  cueText = text;
+  if (!text) return;
+  subCanvas.width = 1024;
+  subCanvas.height = Math.round(1024 * video.videoHeight / video.videoWidth);
+  const g = subCanvas.getContext('2d');
+  g.font = 'bold 48px sans-serif'; g.textAlign = 'center'; g.lineJoin = 'round';
+  g.lineWidth = 9; g.strokeStyle = '#000'; g.fillStyle = '#fff';
+  // ตัดบรรทัดตามคำ (ใช้ได้กับภาษาไทยที่ไม่เว้นวรรค)
+  const seg = new Intl.Segmenter('th', { granularity: 'word' }), lines = [];
+  for (const row of text.split('\n')) {
+    let line = '';
+    for (const { segment } of seg.segment(row)) {
+      if (line && g.measureText(line + segment).width > 960) { lines.push(line); line = ''; }
+      line += segment;
+    }
+    lines.push(line);
+  }
+  let y = subCanvas.height * 0.86 - (lines.length - 1) * 60;
+  for (const l of lines) { g.strokeText(l, 512, y); g.fillText(l, 512, y); y += 60; }
+  gl.activeTexture(gl.TEXTURE2);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, subCanvas);
+  gl.activeTexture(gl.TEXTURE0);
+}
 function upload(){
   if (video.readyState < 2) return false;
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
@@ -209,6 +272,9 @@ function upload(){
   gl.uniform1f(loc('swap'), $('swap').checked ? -1 : 1);
   for (const id of ['floorW','spotW','size','focus']) gl.uniform1f(loc(id), $(id).value / 100);
   gl.uniform1f(loc('fit'), video.videoHeight > video.videoWidth ? video.videoWidth / video.videoHeight * 9 / 16 : 1);
+  updateSub();
+  gl.uniform1i(loc('subTex'), 2);
+  gl.uniform1f(loc('hasSub'), cueText ? 1 : 0);
   gl.uniform1f(loc('map'), $('map').checked ? 1 : 0);
   gl.uniform1i(loc('depthTex'), 1);
   gl.uniform1f(loc('ai'), $('ai').checked && aiReady ? 1 : 0);
